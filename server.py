@@ -209,6 +209,7 @@ The swarm can only READ real comments through these connectors. Give every brief
 - {{"type": "stack_exchange", "site": "stackoverflow", "query": "..."}} — questions; pick the fitting site (parenting, softwarerecs, money, travel, cooking, ux, diy, ...)
 - {{"type": "github_issues", "query": "..."}} — only when the market is software or developer tools
 - {{"type": "app_store_reviews", "query": "exact app name"}} — 1-3 star reviews of that app
+- {{"type": "shopify_app_reviews", "query": "exact Shopify app name or 1-3 keywords"}} — 1-3 star reviews by store owners of Shopify apps; best for e-commerce and small online shops
 - {{"type": "discourse", "forum": "one of the forums below", "query": "..."}} — forum threads and replies
 - {{"type": "youtube_comments", "query": "..."}} — comments on matching videos
 - {{"type": "lemmy_comments", "query": "..."}} — comments on Lemmy, an open Reddit-like network; good for everyday consumer topics

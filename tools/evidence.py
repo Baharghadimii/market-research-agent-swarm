@@ -495,6 +495,85 @@ def app_store_reviews(query: str, apps: int = 2, max_rating: int = 3,
     return items
 
 
+_SHOPIFY_NOT_APPS = {"categories", "collections", "partners", "search", "stories", "sitemap",
+                     "internal", "services", "login", "reviews", "built-for-shopify", "app-groups"}
+_SHOPIFY_HANDLE = re.compile(r"^https://apps\.shopify\.com/([a-z0-9][a-z0-9-]{1,80})(?:[/?#]|$)")
+_SHOPIFY_DATE = re.compile(r">\s*(?:Edited\s+)?([A-Z][a-z]+ \d{1,2}, \d{4})\s*<")
+
+
+def _find_shopify_apps(query: str, apps: int) -> list:
+    """App handles from Google results. The App Store's own search is closed to bots
+    in its robots.txt, so it is never used."""
+    from tools.search import serper_results
+    if not os.environ.get("SERPER_API_KEY"):
+        raise SourceSkipped("SERPER_API_KEY is not set")
+    handles = []
+    for r in serper_results(f"site:apps.shopify.com {query}"):
+        m = _SHOPIFY_HANDLE.match(r.get("link", ""))
+        if m and m.group(1) not in _SHOPIFY_NOT_APPS and m.group(1) not in handles:
+            handles.append(m.group(1))
+    return handles[:apps]
+
+
+def _shopify_text(fragment: str) -> str:
+    return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", fragment))).strip()
+
+
+def parse_shopify_reviews(page: str) -> list:
+    """Reviews on one Shopify App Store review page: id, rating, date, shop name, text."""
+    reviews = []
+    for block in page.split('data-merchant-review="" data-review-content-id="')[1:]:
+        block = block.split("data-merchant-review-reply")[0]  # never the developer's reply
+        rating = re.search(r'aria-label="(\d) out of 5 stars"', block)
+        date = _SHOPIFY_DATE.search(block)
+        body = re.search(r"data-truncate-content-copy[^>]*>(.*?)</div>", block, re.S)
+        shop = re.search(r'tw-text-ellipsis[^"]*" title="([^"]*)"', block)
+        try:
+            created = datetime.strptime(date.group(1), "%B %d, %Y").strftime("%Y-%m-%d") if date else ""
+        except ValueError:
+            created = ""
+        reviews.append({
+            "id": block.split('"', 1)[0],
+            "rating": int(rating.group(1)) if rating else 5,
+            "created": created,
+            "shop": html.unescape(shop.group(1)) if shop else "",
+            "text": _shopify_text(body.group(1)) if body else "",
+        })
+    return reviews
+
+
+def shopify_app_reviews(query: str, apps: int = 3, pages: int = 2, max_rating: int = 3) -> list:
+    """Newest 1-3 star reviews of Shopify apps that Google finds for the query.
+    Reviews are written by store owners, so the author is a shop name."""
+    since = _cutoff().strftime("%Y-%m-%d")
+    stars = "&".join(f"ratings%5B%5D={n}" for n in range(1, max_rating + 1))
+    items = []
+    for handle in _find_shopify_apps(query, apps):
+        for page in range(1, pages + 1):
+            resp = requests.get(
+                f"https://apps.shopify.com/{handle}/reviews?{stars}&sort_by=newest&page={page}",
+                headers={"User-Agent": USER_AGENT}, timeout=TIMEOUT_SEC)
+            if resp.status_code == 404:
+                break
+            resp.raise_for_status()
+            found = parse_shopify_reviews(resp.text)
+            for r in found:
+                if r["rating"] > max_rating or not r["text"] or (r["created"] and r["created"] < since):
+                    continue
+                items.append(Item(
+                    platform="Shopify App Store",
+                    author=r["shop"],
+                    text=r["text"],
+                    url=f"https://apps.shopify.com/{handle}/reviews#review-{r['id']}",
+                    created=r["created"],
+                    title=f"{handle} ({r['rating']} stars)",
+                ))
+            if len(found) < 10 or (found[-1]["created"] and found[-1]["created"] < since):
+                break
+            time.sleep(1)  # be gentle with a site that is not an API
+    return items
+
+
 def discourse_posts(forum: str, query: str, topics: int = 8, posts_per_topic: int = 5) -> list:
     if forum not in DISCOURSE_FORUMS:
         raise ValueError(f"forum not on the allowed list: {forum!r}")
@@ -644,6 +723,8 @@ def _dispatch(spec: dict) -> list:
         return github_issues(query)
     if kind == "app_store_reviews":
         return app_store_reviews(query)
+    if kind == "shopify_app_reviews":
+        return shopify_app_reviews(query)
     if kind == "discourse":
         return discourse_posts(spec.get("forum", ""), query)
     if kind == "youtube_comments":

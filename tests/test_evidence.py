@@ -430,3 +430,62 @@ def test_workaround_quotes_count_as_buyer_signals():
     assert evidence._signal_of({"kind": "workaround"}) == "workaround"
     assert evidence._signal_of({"kind": "workaround", "signal": "time_cost"}) == "time_cost"
     assert evidence._signal_of({"kind": "complaint"}) == "none"
+
+
+SHOPIFY_PAGE = """
+<div data-merchant-review="" data-review-content-id="11" class="x">
+  <div aria-label="1 out of 5 stars" role="img"></div>
+  <div class="tw-text-body-xs">  November 12, 2026  </div>
+  <div data-truncate-content-copy class="m"><p class="tw-break-words">Charged me twice &amp; support never replied.</p></div>
+  <span class="tw-overflow-hidden tw-text-ellipsis tw-whitespace-nowrap" title="Olive &amp; Co">Olive</span>
+  <div data-merchant-review-reply><div data-truncate-content-copy><p>Sorry to hear that! Please contact us.</p></div></div>
+</div>
+<div data-merchant-review="" data-review-content-id="12" class="x">
+  <div aria-label="2 out of 5 stars" role="img"></div>
+  <div>Edited October 3, 2026</div>
+  <div data-truncate-content-copy class="m"><p class="tw-break-words"></p></div>
+  <span class="tw-overflow-hidden tw-text-ellipsis" title="Quiet Shop">Quiet</span>
+</div>
+<div data-merchant-review="" data-review-content-id="13" class="x">
+  <div aria-label="1 out of 5 stars" role="img"></div>
+  <div>January 2, 2020</div>
+  <div data-truncate-content-copy><p>Old complaint.</p></div>
+  <span class="tw-text-ellipsis" title="Old Shop">Old</span>
+</div>
+"""
+
+
+def test_shopify_reviews_are_parsed_without_the_developer_reply():
+    rows = evidence.parse_shopify_reviews(SHOPIFY_PAGE)
+    assert [r["id"] for r in rows] == ["11", "12", "13"]
+    assert rows[0] == {"id": "11", "rating": 1, "created": "2026-11-12", "shop": "Olive & Co",
+                       "text": "Charged me twice & support never replied."}
+    assert rows[1]["created"] == "2026-10-03" and rows[1]["text"] == ""
+
+
+def test_shopify_connector_drops_empty_and_old_reviews(monkeypatch):
+    class Resp:
+        status_code, text = 200, SHOPIFY_PAGE
+        def raise_for_status(self): pass
+    calls = []
+    monkeypatch.setattr(evidence, "_find_shopify_apps", lambda q, n: ["judgeme"])
+    monkeypatch.setattr(evidence.requests, "get", lambda url, **k: calls.append(url) or Resp())
+    items = evidence.shopify_app_reviews("reviews", pages=2)
+    assert [i.author for i in items] == ["Olive & Co"]
+    assert items[0].platform == "Shopify App Store"
+    assert items[0].url == "https://apps.shopify.com/judgeme/reviews#review-11"
+    assert len(calls) == 1  # fewer than 10 reviews means there is no next page
+    assert "sort_by=newest" in calls[0] and "q=" not in calls[0]
+
+
+def test_shopify_search_page_is_never_used(monkeypatch):
+    monkeypatch.setenv("SERPER_API_KEY", "x")
+    import tools.search
+    monkeypatch.setattr(tools.search, "serper_results", lambda q: [
+        {"link": "https://apps.shopify.com/search?q=reviews"},
+        {"link": "https://apps.shopify.com/categories/marketing"},
+        {"link": "https://apps.shopify.com/judgeme/reviews?page=3"},
+        {"link": "https://apps.shopify.com/judgeme"},
+        {"link": "https://apps.shopify.com/loox"},
+    ])
+    assert evidence._find_shopify_apps("reviews", 3) == ["judgeme", "loox"]
