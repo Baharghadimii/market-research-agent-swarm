@@ -69,7 +69,20 @@ def _connect() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH, timeout=15)
     conn.row_factory = sqlite3.Row
     conn.executescript(SCHEMA)
+    _add_missing_columns(conn)
     return conn
+
+
+def _add_missing_columns(conn: sqlite3.Connection) -> None:
+    """Databases made before the site was public lack these two columns."""
+    have = {row["name"] for row in conn.execute("PRAGMA table_info(reports)")}
+    for column in ("visitor", "featured"):
+        if column not in have:
+            try:
+                conn.execute(f"ALTER TABLE reports ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0")
+            except sqlite3.OperationalError as e:
+                if "duplicate column" not in str(e):  # another thread just added it
+                    raise
 
 
 def prompt_key(prompt: str) -> str:
@@ -84,20 +97,20 @@ def new_id() -> str:
 # ── Reports ─────────────────────────────────────────
 
 def save_report(report: dict, prompt: str, kind: str = "report", parent_id: str = None,
-                tracker_id: str = None) -> str:
+                tracker_id: str = None, visitor: bool = False) -> str:
     report_id = new_id()
     opps = report.get("opportunities") or []
     top = opps[0] if opps else {}
     with _connect() as conn:
         conn.execute(
             "INSERT INTO reports (id, created_at, prompt, prompt_key, kind, parent_id, tracker_id, "
-            "top_idea, level, cost, report_json) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            "top_idea, level, cost, report_json, visitor) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 report_id, _now().isoformat(timespec="seconds"), prompt, prompt_key(prompt), kind,
                 parent_id, tracker_id,
                 top.get("name") or (report.get("the_call") or {}).get("recommended_focus", ""),
                 (top.get("evidence_strength") or {}).get("level", "None"),
-                report.get("cost_usd", 0.0), json.dumps(report, ensure_ascii=False),
+                report.get("cost_usd", 0.0), json.dumps(report, ensure_ascii=False), int(visitor),
             ),
         )
     return report_id
@@ -105,7 +118,7 @@ def save_report(report: dict, prompt: str, kind: str = "report", parent_id: str 
 
 def _meta(row: sqlite3.Row) -> dict:
     return {k: row[k] for k in ("id", "created_at", "prompt", "kind", "parent_id", "tracker_id",
-                                "top_idea", "level", "cost")}
+                                "top_idea", "level", "cost", "visitor", "featured")}
 
 
 def get_report(report_id: str):
@@ -118,14 +131,34 @@ def get_report(report_id: str):
     return report
 
 
-def list_reports(limit: int = 40) -> list:
+def _list(condition: str, limit: int) -> list:
     marks = ",".join("?" * len(LISTED_KINDS))
     with _connect() as conn:
         rows = conn.execute(
-            f"SELECT * FROM reports WHERE kind IN ({marks}) ORDER BY created_at DESC LIMIT ?",
+            f"SELECT * FROM reports WHERE kind IN ({marks}) AND {condition} ORDER BY created_at DESC LIMIT ?",
             (*LISTED_KINDS, limit),
         ).fetchall()
     return [_meta(r) for r in rows]
+
+
+def list_reports(limit: int = 40) -> list:
+    """The owner's own reports."""
+    return _list("visitor = 0", limit)
+
+
+def list_visitor_reports(limit: int = 40) -> list:
+    return _list("visitor = 1", limit)
+
+
+def list_featured_reports(limit: int = 40) -> list:
+    """The examples the owner chose to show everyone."""
+    return _list("featured = 1", limit)
+
+
+def set_featured(report_id: str, featured: bool) -> bool:
+    with _connect() as conn:
+        return conn.execute("UPDATE reports SET featured = ? WHERE id = ?",
+                            (int(featured), report_id)).rowcount > 0
 
 
 def delete_report(report_id: str) -> bool:
@@ -142,7 +175,7 @@ def previous_report(report_id: str):
         marks = ",".join("?" * len(LISTED_KINDS))
         prev = conn.execute(
             f"SELECT id FROM reports WHERE prompt_key = ? AND created_at < ? AND id != ? "
-            f"AND kind IN ({marks}) AND kind != 'deep' ORDER BY created_at DESC LIMIT 1",
+            f"AND kind IN ({marks}) AND kind != 'deep' AND visitor = 0 ORDER BY created_at DESC LIMIT 1",
             (row["prompt_key"], row["created_at"], report_id, *LISTED_KINDS),
         ).fetchone()
     return get_report(prev["id"]) if prev else None

@@ -649,6 +649,10 @@
     .deeper-btn { margin-top: 16px; }
     .product-line { margin-bottom: 4px; overflow-wrap: anywhere; }
 
+    /* Visitors don't get the owner's controls. The server refuses them too. */
+    body:not(.owner) .owner-only { display: none !important; }
+    body.owner .visitor-only { display: none !important; }
+
     /* ── RESPONSIVE ── */
     @media (max-width: 600px) {
       header { padding: 20px; }
@@ -678,7 +682,7 @@
   <!-- TABS -->
   <nav class="tabs" role="tablist" aria-label="Sections">
     <button type="button" class="tab active" id="tabNew" role="tab" aria-selected="true" onclick="goTab('new')">New research</button>
-    <button type="button" class="tab" id="tabPast" role="tab" aria-selected="false" onclick="goTab('past')">Past reports <span class="tab-count" id="pastCount"></span></button>
+    <button type="button" class="tab" id="tabPast" role="tab" aria-selected="false" onclick="goTab('past')"><span class="owner-only">Past reports</span><span class="visitor-only">Example reports</span> <span class="tab-count" id="pastCount"></span></button>
   </nav>
 
   <!-- PROMPT -->
@@ -694,7 +698,7 @@
       <span class="example-chip" onclick="fillPrompt(this)">Adults learning a new language</span>
       <span class="example-chip" onclick="fillPrompt(this)">First-time founders building with no-code tools</span>
     </div>
-    <details class="paste-box">
+    <details class="paste-box owner-only">
       <summary>Add comments from Reddit or Facebook (optional)</summary>
       <p class="paste-hint">The swarm can't read these sites, so paste what you found yourself. The quickest way: open a thread, press Cmd+A then Cmd+C, and paste the whole page. You can paste several pages, and putting each thread's link on the line above it lets quotes link back. Single comments separated by blank lines work too. Take out private details first, because pasted text is sent to AI models.</p>
       <label class="paste-label" for="pasteReddit">Reddit pages or comments</label>
@@ -708,14 +712,19 @@
       <svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
       Run Research
     </button>
+    <div class="spend-line visitor-only">Free demo: 3 reports a day. Reports are saved and anyone with the link can read them, so leave out private details.</div>
     <div class="spend-line" id="spendLine"></div>
   </section>
 
   <!-- PAST REPORTS -->
   <div class="home-lists" id="homeLists" style="display:none;">
     <div class="mini-card" id="pastCard">
-      <div class="mini-card-title">Past reports</div>
+      <div class="mini-card-title"><span class="owner-only">Past reports</span><span class="visitor-only">Example reports</span></div>
       <div id="pastList"></div>
+    </div>
+    <div class="mini-card owner-only" id="visitorCard" style="display:none;">
+      <div class="mini-card-title">Run by visitors</div>
+      <div id="visitorList"></div>
     </div>
     <div class="mini-card" id="trackersCard" style="display:none;">
       <div class="mini-card-title">Tracked questions</div>
@@ -772,7 +781,7 @@
     </div>
 
     <div class="report-toolbar" id="reportToolbar"></div>
-    <div class="quote-meta track-explain">Reruns this question every 30 days and shows what changed. Pasted comments aren't saved, so tracked runs use public sources only.</div>
+    <div class="quote-meta track-explain owner-only">Reruns this question every 30 days and shows what changed. Pasted comments aren't saved, so tracked runs use public sources only.</div>
     <div id="compareSlot"></div>
     <div class="deep-banner" id="deepBanner" style="display:none;"></div>
 
@@ -804,7 +813,7 @@
     <div class="mini-card" id="threadsCard" style="margin-top:16px;display:none;">
       <div class="mini-card-title">🧵 Reddit Threads Worth Reading</div>
       <div class="mini-list" id="threadsList"></div>
-      <button type="button" class="paste-check" onclick="openPasteBox()">Paste comments from these and run again</button>
+      <button type="button" class="paste-check owner-only" onclick="openPasteBox()">Paste comments from these and run again</button>
     </div>
 
     <!-- EVIDENCE COVERAGE -->
@@ -984,7 +993,7 @@
         <a href="${safeUrl(t.url)}" target="_blank" rel="noopener noreferrer">${esc(t.title)}</a>
         <div class="quote-meta">${esc(t.subreddit)}${t.date ? ' · ' + esc(t.date) : ''}</div>
       </div>`).join('') +
-      '<div class="mini-item quote-meta">Found through Google. The swarm can\'t read Reddit itself, so these are not counted as evidence until you paste them.</div>';
+      '<div class="mini-item quote-meta">Found through Google. The swarm can\'t read Reddit itself, so these are not counted as evidence<span class="owner-only"> until you paste them</span>.</div>';
     card.style.display = 'block';
   }
 
@@ -1277,7 +1286,7 @@
     }
     const res = await fetch(url, opts);
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    if (!res.ok) throw Object.assign(new Error(data.error || `HTTP ${res.status}`), {status: res.status});
     return data;
   }
 
@@ -1297,6 +1306,23 @@
   // ── PAST REPORTS ──
   const KIND_LABEL = {deep: 'Deep dive', tracked: 'Tracked run'};
 
+  function reportRow(r) {
+    const p = r.prompt || '';
+    const short = p.length > 90 ? p.substring(0, 90) + '…' : p;
+    const kind = KIND_LABEL[r.kind] ? `<span class="badge badge-blue">${esc(KIND_LABEL[r.kind])}</span>` : '';
+    const shown = r.featured ? '<span class="badge badge-blue owner-only">Shown to visitors</span>' : '';
+    const idea = r.top_idea ? `<span>${esc(r.top_idea)}${r.level ? ' · ' + esc(r.level) : ''}</span>` : (r.level ? `<span>${esc(r.level)}</span>` : '');
+    const cost = r.cost != null ? `<span>$${Number(r.cost).toFixed(2)}</span>` : '';
+    return `
+      <div class="report-row">
+        <div class="report-row-main" data-report="${esc(r.id)}">
+          <div class="report-row-prompt">${esc(short)}</div>
+          <div class="report-row-meta"><span>${esc(localDate(r.created_at))}</span>${kind}${shown}${idea}${cost}</div>
+        </div>
+        <button type="button" class="small-btn owner-only" data-delete-report="${esc(r.id)}">Delete</button>
+      </div>`;
+  }
+
   async function loadPastReports() {
     const pastList = document.getElementById('pastList');
     const trackersCard = document.getElementById('trackersCard');
@@ -1310,24 +1336,13 @@
     const reports = data.reports || [];
     document.getElementById('pastCount').textContent = reports.length ? `(${reports.length})` : '';
     if (!reports.length) {
-      pastList.innerHTML = '<div class="mini-item quote-meta" style="padding-left:0;">No saved reports yet.</div>';
+      pastList.innerHTML = '<div class="mini-item quote-meta" style="padding-left:0;">No reports here yet.</div>';
     } else {
-      pastList.innerHTML = reports.map(r => {
-        const p = r.prompt || '';
-        const short = p.length > 90 ? p.substring(0, 90) + '…' : p;
-        const kind = KIND_LABEL[r.kind] ? `<span class="badge badge-blue">${esc(KIND_LABEL[r.kind])}</span>` : '';
-        const idea = r.top_idea ? `<span>${esc(r.top_idea)}${r.level ? ' · ' + esc(r.level) : ''}</span>` : (r.level ? `<span>${esc(r.level)}</span>` : '');
-        const cost = r.cost != null ? `<span>$${Number(r.cost).toFixed(2)}</span>` : '';
-        return `
-          <div class="report-row">
-            <div class="report-row-main" data-report="${esc(r.id)}">
-              <div class="report-row-prompt">${esc(short)}</div>
-              <div class="report-row-meta"><span>${esc(localDate(r.created_at))}</span>${kind}${idea}${cost}</div>
-            </div>
-            <button type="button" class="small-btn" data-delete-report="${esc(r.id)}">Delete</button>
-          </div>`;
-      }).join('');
+      pastList.innerHTML = reports.map(reportRow).join('');
     }
+    const fromVisitors = data.visitor_reports || [];
+    document.getElementById('visitorCard').style.display = fromVisitors.length ? '' : 'none';
+    document.getElementById('visitorList').innerHTML = fromVisitors.map(reportRow).join('');
     const trackers = data.trackers || [];
     trackersCard.style.display = trackers.length ? '' : 'none';
     document.getElementById('trackersList').innerHTML = trackers.map(t => `
@@ -1497,11 +1512,28 @@
     return '<button type="button" class="paste-check" onclick="startTrack()">Track this question monthly</button>';
   }
 
+  function featureSlotHtml(saved) {
+    return `<button type="button" class="paste-check" onclick="toggleFeatured()">${saved && saved.featured ? 'Shown to visitors · Hide' : 'Show to visitors'}</button>`;
+  }
+
+  async function toggleFeatured() {
+    if (!currentReport) return;
+    const saved = currentReport.saved;
+    try {
+      const r = await api('POST', `/reports/${encodeURIComponent(saved.id)}/feature`, {featured: !saved.featured});
+      saved.featured = r.featured;
+      document.getElementById('featureSlot').innerHTML = featureSlotHtml(saved);
+    } catch (err) {
+      showError(`Something went wrong: ${err.message}`);
+    }
+  }
+
   function renderToolbar(data) {
     document.getElementById('reportToolbar').innerHTML = `
       <button type="button" class="paste-check" onclick="downloadReport()">Download</button>
-      <span id="notionSlot">${notionSlotHtml(data.notion_url)}</span>
-      <span id="trackSlot">${trackSlotHtml(data.tracker)}</span>
+      <span id="notionSlot" class="owner-only">${notionSlotHtml(data.notion_url)}</span>
+      <span id="trackSlot" class="owner-only">${trackSlotHtml(data.tracker)}</span>
+      <span id="featureSlot" class="owner-only">${featureSlotHtml(data.saved)}</span>
       <button type="button" class="paste-check" id="copyBtn" onclick="copyLink()">Copy link</button>`;
   }
 
@@ -1611,7 +1643,7 @@
       pollJob(r.job_id);
     } catch (err) {
       setView(currentReport ? 'results' : 'home');
-      showError(`Something went wrong: ${err.message}`);
+      showError(err.status === 429 ? err.message : `Something went wrong: ${err.message}`);  // 429: a limit, not a fault
       loadSpending();
     }
   }
@@ -1692,6 +1724,8 @@
   }
 
   // ── STARTUP ──
+  // Everyone starts as a visitor; the owner's controls appear only if the server says so.
+  api('GET', '/me').then(me => document.body.classList.toggle('owner', me.owner === true)).catch(() => {});
   loadSpending();
   if (location.hash === '#past') showPast();
   else if (hashReportId()) loadReport(hashReportId());

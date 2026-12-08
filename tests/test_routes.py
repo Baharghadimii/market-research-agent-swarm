@@ -81,10 +81,17 @@ def stub_pipeline(monkeypatch):
     monkeypatch.setattr(server, "run_pipeline", fake_pipeline)
 
 
+OWNER_KEY = "test-owner-key"
+
+
 @pytest.fixture
-def client():
+def client(monkeypatch):
+    """The owner: Caddy adds this header once the password is accepted."""
+    monkeypatch.setenv("OWNER_KEY", OWNER_KEY)
     server.app.config["TESTING"] = True
-    return server.app.test_client()
+    c = server.app.test_client()
+    c.environ_base["HTTP_X_SWARM_OWNER"] = OWNER_KEY
+    return c
 
 
 def wait_job(client, job_id):

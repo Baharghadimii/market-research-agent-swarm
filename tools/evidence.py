@@ -677,7 +677,8 @@ def youtube_comments(query: str, videos: int = 3, limit: int = 20) -> list:
         raise SourceSkipped("YOUTUBE_API_KEY is not set")
     found = _get(
         "https://www.googleapis.com/youtube/v3/search",
-        {"part": "snippet", "type": "video", "q": query, "maxResults": videos, "key": key},
+        {"part": "snippet", "type": "video", "q": query, "maxResults": videos},
+        {"X-Goog-Api-Key": key},  # in a header, because error messages repeat the URL
     )
     items = []
     for video in found.get("items", []):
@@ -691,8 +692,8 @@ def youtube_comments(query: str, videos: int = 3, limit: int = 20) -> list:
                     "maxResults": limit,
                     "order": "relevance",
                     "textFormat": "plainText",
-                    "key": key,
                 },
+                {"X-Goog-Api-Key": key},
             )
         except requests.HTTPError:
             continue  # comments are turned off on this video
@@ -736,6 +737,11 @@ def _dispatch(spec: dict) -> list:
     raise ValueError(f"unknown connector type: {kind!r}")
 
 
+def safe_error(e: Exception) -> str:
+    """An error message fit for a public report: URL parameters can hold keys, so drop them."""
+    return f"{type(e).__name__}: {re.sub(r'[?][^ ]*', '', str(e))}"[:200]
+
+
 def _run_one_connector(spec: dict) -> tuple:
     entry = {
         "type": spec.get("type"),
@@ -753,7 +759,7 @@ def _run_one_connector(spec: dict) -> tuple:
     except SourceSkipped as e:
         entry.update(status="skipped", detail=str(e))
     except Exception as e:
-        entry.update(status="failed", detail=f"{type(e).__name__}: {e}"[:200])
+        entry.update(status="failed", detail=safe_error(e))
         print(f"[WARN] connector failed {entry}", flush=True)
     entry["seconds"] = round(time.time() - started, 1)
     return found, entry

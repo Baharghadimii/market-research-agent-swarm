@@ -54,7 +54,8 @@ def check() -> tuple:
     a genuine, useful report. Returns (healthy: bool, detail: str)."""
     start = time.time()
     try:
-        resp = requests.post(API_URL, json={"prompt": TEST_PROMPT}, timeout=TIMEOUT_SEC)
+        resp = requests.post(API_URL, json={"prompt": TEST_PROMPT}, timeout=TIMEOUT_SEC,
+                             headers={"X-Swarm-Owner": os.environ.get("OWNER_KEY", "")})
     except requests.exceptions.Timeout:
         return False, f"Request timed out after {TIMEOUT_SEC}s — server may be hung or stuck"
     except requests.exceptions.ConnectionError as e:
@@ -63,6 +64,9 @@ def check() -> tuple:
         return False, f"Unexpected request error: {type(e).__name__}: {e}"
 
     elapsed = round(time.time() - start, 1)
+
+    if resp.status_code == 429:  # visitors used up the day's budget; nothing is broken
+        return True, "Skipped — the daily spending limit is reached"
 
     if resp.status_code != 200:
         return False, f"HTTP {resp.status_code} after {elapsed}s: {resp.text[:500]}"

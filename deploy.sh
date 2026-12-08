@@ -3,6 +3,8 @@
 # Run from your Mac:  ./deploy.sh   (needs SSH access to the server)
 set -eu
 HOST=root@209.250.232.171
+KEY="${SWARM_SSH_KEY:-$HOME/.ssh/vultr_etsy}"
+ssh() { command ssh -i "$KEY" -o IdentitiesOnly=yes "$@"; }
 DIR=/root/market-research-agent-swarm
 ssh "$HOST" "cd $DIR && git pull -q --ff-only origin main && venv/bin/python -c 'import server'"
 for i in $(seq 1 90); do

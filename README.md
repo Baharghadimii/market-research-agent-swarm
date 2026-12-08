@@ -22,6 +22,7 @@ Reddit, Facebook and Discord can't be read, and every report says so. Each repor
 - **Signs people would pay** flags quotes where people mention what they pay, say they'd pay, or describe switching products.
 - **Competitor strength** shows App Store ratings, rating counts and prices for products that already exist.
 - **Notion copy:** every finished report, deep dive and tracked run is copied to a Swarm Reports database automatically, which doubles as a backup (needs `NOTION_API_KEY` and `NOTION_PARENT_PAGE_ID`; set `AUTO_NOTION=off` to stop it). **Download** saves a report as Markdown.
+- **Public demo:** visitors can run 3 reports a day each, open their own reports and see examples the owner chose. Deleting, tracking, Notion, pasted comments and `/research` need the owner's key (`OWNER_KEY`), checked on the server.
 - **Daily spending limit:** runs are refused once the day's spending would pass `DAILY_LIMIT_USD` (default $3, Vancouver time). Reports, spending and trackers are stored in `data/swarm.db`.
 
 ## Architecture
@@ -101,10 +102,11 @@ SERPER_API_KEY=         # from serper.dev
 
 ## Usage
 
-POST a prompt to `/research`:
+POST a prompt to `/research`, with the `OWNER_KEY` from your `.env`:
 
 ```
 curl -X POST http://localhost:5000/research \
+  -H "X-Swarm-Owner: $OWNER_KEY" \
   -H "Content-Type: application/json" \
   -d '{"prompt": "AI agent tools for founders"}'
 

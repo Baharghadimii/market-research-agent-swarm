@@ -13,9 +13,12 @@ True planner-executor architecture:
 """
 
 import os
+import hmac
+import ipaddress
 import json
 import time
 import threading
+from functools import wraps
 from concurrent.futures import ThreadPoolExecutor
 from dotenv import load_dotenv
 load_dotenv()
@@ -37,10 +40,52 @@ from tools.evidence import (
     pick_reddit_threads,
     preview_pasted,
     run_connectors,
+    safe_error,
     verify_extractions,
 )
 
 app = Flask(__name__, static_folder="static")
+
+# ────────────────────────────────────────────────
+# THE OWNER AND VISITORS
+# The site is public. Caddy adds the X-Swarm-Owner header on the address that
+# asks for a password, and strips it on the public address. Anyone without the
+# right key is a visitor, so a missing key locks the owner out, never strangers in.
+# ────────────────────────────────────────────────
+VISITOR_RUNS_PER_DAY = 3
+VISITOR_MAX_RUNNING = 2  # the server is small, and other sites run on it
+
+def is_owner() -> bool:
+    key = os.environ.get("OWNER_KEY", "")
+    sent = request.headers.get("X-Swarm-Owner", "")
+    return bool(key) and hmac.compare_digest(sent.encode(), key.encode())
+
+def owner_only(view):
+    @wraps(view)
+    def wrapped(*args, **kwargs):
+        if not is_owner():
+            return jsonify({"error": "Only the site's owner can do that."}), 403
+        return view(*args, **kwargs)
+    return wrapped
+
+def visitor_key() -> str:
+    """Who is asking, for the per-visitor limit. Kept in memory only, never saved."""
+    # Caddy sets this header itself and ignores any value the visitor sends.
+    ip = request.headers.get("X-Forwarded-For", "").split(",")[-1].strip() or request.remote_addr or ""
+    try:
+        address = ipaddress.ip_address(ip)
+    except ValueError:
+        return "unknown"
+    if address.version == 6:  # one home usually has a whole /64
+        return str(ipaddress.ip_network(f"{address}/64", strict=False))
+    return str(address)
+
+def visible_report(report_id: str):
+    """The report, if this person may see it: visitors get visitors' reports and chosen examples."""
+    report = store.get_report(report_id)
+    if report and (is_owner() or report["saved"]["visitor"] or report["saved"]["featured"]):
+        return report
+    return None
 
 # ── OpenRouter client ──
 client = OpenAI(
@@ -306,7 +351,7 @@ def run_researchers_parallel(researchers: list, on_done=None) -> dict:
             output = {
                 "items": [],
                 "connector_log": [{"type": "researcher", "target": rid, "query": "",
-                                   "status": "failed", "items": 0, "detail": str(e)[:200]}],
+                                   "status": "failed", "items": 0, "detail": safe_error(e)}],
                 "leads": "",
             }
         with lock:
@@ -455,7 +500,7 @@ def extract_all(researcher_results: dict, prompt: str):
             print(f"[ERROR] extractor failed for {rid}: {type(e).__name__}: {e}", flush=True)
             with lock:
                 failures.append({"type": "extractor", "target": data["brief"].get("source", rid),
-                                 "query": "", "status": "failed", "items": 0, "detail": str(e)[:200]})
+                                 "query": "", "status": "failed", "items": 0, "detail": type(e).__name__})
 
     # Large pastes are read in batches so nothing past the first batch is ignored.
     for rid, data in researcher_results.items():
@@ -681,7 +726,12 @@ def find_reddit_threads(plan: dict, prompt: str) -> list:
 def index():
     return send_from_directory("static", "index.html")
 
+@app.route("/me")
+def me():
+    return jsonify({"owner": is_owner()})
+
 @app.route("/preview-pasted", methods=["POST"])
+@owner_only
 def preview_pasted_route():
     """Show how pasted text would be split, before paying for a run."""
     body = request.get_json(silent=True) or {}
@@ -706,6 +756,9 @@ class RunCost:
             self.total += amount or 0.0
 
 class SpendingLimit(Exception):
+    pass
+
+class VisitorLimit(SpendingLimit):
     pass
 
 def research_goal(prompt: str, focus: dict = None) -> str:
@@ -860,15 +913,42 @@ def check_limit(extra_running: int = 0):
             "(including runs in progress). It resets at midnight Vancouver time."
         )
 
-def start_job(prompt: str, pasted=None, focus: dict = None, parent_id: str = None, kind: str = "report") -> str:
-    check_limit()
+START_LOCK = threading.Lock()  # check the limits and claim a place as one step
+VISITOR_RUNS = {}  # (day, visitor) -> runs started
+
+def check_visitor_limit(visitor: str):
+    if VISITOR_RUNS.get((store._today(), visitor), 0) >= VISITOR_RUNS_PER_DAY:
+        raise VisitorLimit(f"You have used your {VISITOR_RUNS_PER_DAY} free reports for today. Please come back tomorrow.")
+    if _running_jobs() >= VISITOR_MAX_RUNNING:
+        raise VisitorLimit("Other reports are running right now. Please try again in a couple of minutes.")
+    try:
+        check_limit()
+    except SpendingLimit:
+        raise VisitorLimit("This free demo has used its budget for today. Please come back tomorrow.")
+
+def count_visitor_run(visitor: str):
+    today = store._today()
+    for key in [k for k in VISITOR_RUNS if k[0] != today]:
+        del VISITOR_RUNS[key]
+    VISITOR_RUNS[(today, visitor)] = VISITOR_RUNS.get((today, visitor), 0) + 1
+
+def start_job(prompt: str, pasted=None, focus: dict = None, parent_id: str = None, kind: str = "report",
+              visitor: str = None) -> str:
+    """Start a run. visitor is None for the owner, or the visitor_key() of whoever asked."""
     job_id = store.new_id()
     job = {"id": job_id, "status": "running", "kind": kind, "stage": "plan", "detail": "Starting",
-           "done_stages": [], "report_id": None, "error": None, "started": time.time()}
-    with JOBS_LOCK:
-        for old_id in [k for k, j in JOBS.items() if time.time() - j["started"] > 3 * 3600]:
-            JOBS.pop(old_id, None)
-        JOBS[job_id] = job
+           "done_stages": [], "report_id": None, "error": None, "started": time.time(),
+           "visitor": visitor is not None}
+    with START_LOCK:
+        if visitor is not None:
+            check_visitor_limit(visitor)
+            count_visitor_run(visitor)
+        else:
+            check_limit()
+        with JOBS_LOCK:
+            for old_id in [k for k, j in JOBS.items() if time.time() - j["started"] > 3 * 3600]:
+                JOBS.pop(old_id, None)
+            JOBS[job_id] = job
 
     def progress(stage, detail=""):
         with JOBS_LOCK:
@@ -881,11 +961,12 @@ def start_job(prompt: str, pasted=None, focus: dict = None, parent_id: str = Non
         cost = RunCost()
         try:
             report = run_pipeline(prompt, pasted, focus, cost, progress)
-            report_id = store.save_report(report, prompt, kind, parent_id)
+            report_id = store.save_report(report, prompt, kind, parent_id, visitor=visitor is not None)
             store.record_spend(cost.total, f"{kind}: {prompt[:80]}")  # before "done", so the page sees it
             cost.total = 0.0
-            progress("extras", "Saving a copy to Notion")
-            auto_send_to_notion(report_id)  # before "done", so the page shows the Notion link
+            if visitor is None:  # strangers' reports stay out of the owner's Notion
+                progress("extras", "Saving a copy to Notion")
+                auto_send_to_notion(report_id)  # before "done", so the page shows the Notion link
             with JOBS_LOCK:
                 job.update(status="done", report_id=report_id, done_stages=list(JOB_STAGES))
         except Exception as e:
@@ -954,6 +1035,8 @@ def create_job():
     if not prompt:
         return jsonify({"error": "Prompt is required"}), 400
     try:
+        if not is_owner():
+            return jsonify({"job_id": start_job(prompt[:2000], visitor=visitor_key())}), 202
         _remember_public_base()
         return jsonify({"job_id": start_job(prompt[:2000], body.get("pasted"))}), 202
     except SpendingLimit as e:
@@ -971,6 +1054,11 @@ def job_status(job_id):
     with JOBS_LOCK:
         job = JOBS.get(job_id)
         job = dict(job, done_stages=list(job["done_stages"])) if job else None
+    if job and not is_owner():
+        if not job["visitor"]:
+            job = None
+        elif job["error"]:
+            job["error"] = "The run failed. Please try again."  # details can be private
     if not job:
         return jsonify({"error": "No such job. It may have finished more than three hours ago."}), 404
     job["elapsed"] = round(time.time() - job.pop("started"))
@@ -978,13 +1066,21 @@ def job_status(job_id):
 
 @app.route("/reports")
 def reports_index():
-    return jsonify({"reports": store.list_reports(), "trackers": store.list_trackers(), "spending": store.spending()})
+    if not is_owner():
+        return jsonify({"reports": store.list_featured_reports(), "trackers": [], "spending": store.spending()})
+    return jsonify({"reports": store.list_reports(), "visitor_reports": store.list_visitor_reports(),
+                    "trackers": store.list_trackers(), "spending": store.spending()})
 
 @app.route("/reports/<report_id>")
 def report_detail(report_id):
-    report = store.get_report(report_id)
+    report = visible_report(report_id)
     if not report:
         return jsonify({"error": "Report not found"}), 404
+    if not is_owner():
+        parent = report["saved"]["parent_id"]
+        if parent and not visible_report(parent):
+            report["saved"]["parent_id"] = None
+        return jsonify({**report, "compare": None, "tracker": None, "notion_url": None})
     previous = store.previous_report(report_id)
     report["compare"] = compare_reports(previous, report) if previous else None
     report["tracker"] = store.tracker_for(report["saved"]["prompt"])
@@ -992,12 +1088,13 @@ def report_detail(report_id):
     return jsonify(report)
 
 @app.route("/reports/<report_id>", methods=["DELETE"])
+@owner_only
 def report_delete(report_id):
     return (jsonify({"deleted": True}), 200) if store.delete_report(report_id) else (jsonify({"error": "Report not found"}), 404)
 
 @app.route("/reports/<report_id>/deeper", methods=["POST"])
 def report_deeper(report_id):
-    report = store.get_report(report_id)
+    report = visible_report(report_id)
     if not report:
         return jsonify({"error": "Report not found"}), 404
     body = request.get_json(silent=True) or {}
@@ -1006,14 +1103,26 @@ def report_deeper(report_id):
     if not isinstance(index, int) or not 0 <= index < len(opps):
         return jsonify({"error": "Pick one of this report's opportunities"}), 400
     focus = {k: opps[index].get(k, "") for k in ("name", "what", "who")}
+    visitor = None if is_owner() else visitor_key()
     try:
-        _remember_public_base()
-        job_id = start_job(report["saved"]["prompt"], focus=focus, parent_id=report_id, kind="deep")
+        if visitor is None:
+            _remember_public_base()
+        job_id = start_job(report["saved"]["prompt"], focus=focus, parent_id=report_id, kind="deep", visitor=visitor)
         return jsonify({"job_id": job_id}), 202
     except SpendingLimit as e:
         return jsonify({"error": str(e)}), 429
 
+@app.route("/reports/<report_id>/feature", methods=["POST"])
+@owner_only
+def report_feature(report_id):
+    """Show a report to visitors as an example, or stop showing it."""
+    featured = bool((request.get_json(silent=True) or {}).get("featured"))
+    if not store.set_featured(report_id, featured):
+        return jsonify({"error": "Report not found"}), 404
+    return jsonify({"featured": featured})
+
 @app.route("/reports/<report_id>/track", methods=["POST"])
+@owner_only
 def report_track(report_id):
     report = store.get_report(report_id)
     if not report:
@@ -1022,10 +1131,12 @@ def report_track(report_id):
     return jsonify({"tracker": store.tracker_for(report["saved"]["prompt"]) or {"id": tracker_id}})
 
 @app.route("/trackers/<tracker_id>", methods=["DELETE"])
+@owner_only
 def tracker_stop(tracker_id):
     return (jsonify({"stopped": True}), 200) if store.stop_tracker(tracker_id) else (jsonify({"error": "Tracker not found"}), 404)
 
 @app.route("/reports/<report_id>/notion", methods=["POST"])
+@owner_only
 def report_to_notion(report_id):
     if not store.get_report(report_id):
         return jsonify({"error": "Report not found"}), 404
@@ -1042,6 +1153,7 @@ def spending_status():
     return jsonify(store.spending())
 
 @app.route("/research", methods=["POST"])
+@owner_only
 def research():
     """Synchronous run, kept for the daily health check and scripts."""
     body   = request.get_json(silent=True) or {}
@@ -1069,4 +1181,4 @@ def research():
 if __name__ == "__main__":
     if os.environ.get("TRACKERS", "on") != "off":
         threading.Thread(target=tracker_loop, daemon=True).start()
-    app.run(host="0.0.0.0", port=5000, debug=False)
+    app.run(host="127.0.0.1", port=5000, debug=False)  # only Caddy, on this machine, can reach it
